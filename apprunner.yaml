@@ -1,10 +1,28 @@
 version: 1.0
-runtime: docker
+runtime: python311
 build:
   commands:
+    pre-build:
+      - yum install -y atk cups-libs gtk3 libXcomposite libXdamage libXrandr mesa-libgbm pango alsa-lib nss at-spi2-atk libdrm libxkbcommon
     build:
-      - docker build -t scrapling-scraper .
+      - pip3 install -r requirements.txt
+      - scrapling install
+      - PLAYWRIGHT_BROWSERS_PATH=/app/.browsers python3 -m playwright install chromium
+  env:
+    - name: PIP_CACHE_DIR
+      value: /tmp/pip-cache
+    - name: PLAYWRIGHT_BROWSERS_PATH
+      value: /app/.browsers
 run:
+  runtime-version: 3.11.14
+  pre-run:
+    - yum install -y atk cups-libs gtk3 libXcomposite libXdamage libXrandr mesa-libgbm pango alsa-lib nss at-spi2-atk libdrm libxkbcommon
+  command: python3 main.py
   network:
     port: 3003
     env: PORT
+  env:
+    - name: PORT
+      value: "3003"
+    - name: PLAYWRIGHT_BROWSERS_PATH
+      value: /app/.browsers
