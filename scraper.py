@@ -1,5 +1,4 @@
 import time
-import re
 import json
 import logging
 from dataclasses import dataclass, field, asdict
@@ -14,13 +13,11 @@ log = logging.getLogger("scraper")
 MIN_ADS = 10
 MAX_ADS = 1000
 DEFAULT_ADS = 400
-DEFAULT_TIMEOUT_MS = 180_000
-SCROLL_DELAY_MS = 3_000
-MAX_STALE_SCROLLS = 10
+DEFAULT_TIMEOUT_MS = 120_000
+SCROLL_DELAY_MS = 2_000
+MAX_STALE_SCROLLS = 5
 
 AD_CONTAINER_SELECTOR = "div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml"
-ADVERTISER_NAME_SELECTOR = "div.x8t9es0.x1ldc4aq.x1xlr1w8.x1cgboj8.x4hq6eo.xq9mrsl.x1yc453h.x1h4wwuj.xeuugli"
-METADATA_SPAN_SELECTOR = "span.x8t9es0.xw23nyj.xo1l8bm.x63nzvj.x108nfp6.xq9mrsl.x1h4wwuj.xeuugli"
 
 
 # --- Data types ---
@@ -68,19 +65,161 @@ def build_url(facebook_page_id: str) -> str:
     return f"https://www.facebook.com/ads/library/?{urlencode(params)}"
 
 
-# --- JS snippets executed inside the browser ---
+# --- Combined JS: does EVERYTHING in one browser round-trip ---
 
-JS_DISMISS_COOKIE = """
-() => {
+JS_INIT = """
+(delayMs) => {
+    // Dismiss cookie consent
+    let cookieResult = 'no_dialog';
     const btns = document.querySelectorAll('button, [role="button"]');
     for (const b of btns) {
         const t = (b.textContent || '').trim().toLowerCase();
         if (t.includes('allow all cookies') || t.includes('accept all') || t.includes('allow essential and optional cookies')) {
             b.click();
-            return 'dismissed';
+            cookieResult = 'dismissed';
+            break;
         }
     }
-    return 'no_dialog';
+
+    // Collect initial state
+    const adContainers = document.querySelectorAll('div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml');
+    const allDivs = Array.from(document.querySelectorAll('div'));
+    const pageText = document.body.innerText || '';
+    const allButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
+    const seeMoreButton = allButtons.find(b => /see more|load more|show more/i.test(b.textContent || ''));
+
+    // Advertiser name
+    const advEl = document.querySelector('div.x8t9es0.x1ldc4aq.x1xlr1w8.x1cgboj8.x4hq6eo.xq9mrsl.x1yc453h.x1h4wwuj.xeuugli');
+    const advertiserName = advEl ? (advEl.textContent || '').trim() || null : null;
+
+    return {
+        cookieResult,
+        advertiserName,
+        adCount: adContainers.length,
+        hasSpinner: allDivs.some(d => d.getAttribute('role') === 'progressbar' || d.className.includes('loading')),
+        hasRateLimit: pageText.includes('rate limit') || pageText.includes('Rate limit'),
+        hasCaptcha: !!document.querySelector('iframe[src*="captcha"]') || pageText.includes('CAPTCHA'),
+        hasLoginWall: pageText.includes('Log in') && pageText.includes('Create new account'),
+        hasErrorMessage: pageText.includes('Something went wrong') || pageText.includes("content isn't available"),
+        hasSeeMoreButton: seeMoreButton ? (seeMoreButton.textContent || '').trim() : null,
+        scrollHeight: document.body.scrollHeight,
+        title: document.title,
+        url: window.location.href,
+    };
+}
+"""
+
+JS_SCROLL_AND_EXTRACT = """
+(delayMs) => {
+    return new Promise((resolve) => {
+        const preHeight = document.body.scrollHeight;
+        const prePos = window.scrollY;
+
+        // Scroll to bottom
+        window.scrollTo(0, document.body.scrollHeight);
+
+        // Try clicking "See more"
+        let clickedSeeMore = false;
+        const allBtns = document.querySelectorAll('button, [role="button"]');
+        for (const b of allBtns) {
+            if (/^see more$/i.test((b.textContent || '').trim())) {
+                b.click();
+                clickedSeeMore = true;
+                break;
+            }
+        }
+
+        // Wait for content to load, then extract
+        setTimeout(() => {
+            const postHeight = document.body.scrollHeight;
+            const postPos = window.scrollY;
+
+            // Extract ads
+            const adContainers = document.querySelectorAll('div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml');
+            const ads = [];
+
+            adContainers.forEach((adCard) => {
+                const libraryIdSpan = adCard.querySelector('span.x8t9es0.xw23nyj.xo1l8bm.x63nzvj.x108nfp6.xq9mrsl.x1h4wwuj.xeuugli');
+                const libraryIdMatch = (libraryIdSpan?.textContent || '').match(/Library ID:[ ]*([0-9]+)/);
+                const libraryId = libraryIdMatch ? libraryIdMatch[1] : null;
+                if (!libraryId) return;
+
+                const metadataSpans = Array.from(
+                    adCard.querySelectorAll('span.x8t9es0.xw23nyj.xo1l8bm.x63nzvj.x108nfp6.xq9mrsl.x1h4wwuj.xeuugli')
+                );
+                let startDate = null;
+                let endDate = null;
+
+                const dateRangeSpan = metadataSpans.find(s =>
+                    /[0-9]{1,2} [A-Za-z]{3} [0-9]{4} - [0-9]{1,2} [A-Za-z]{3} [0-9]{4}/.test(s.textContent || '')
+                );
+                if (dateRangeSpan?.textContent) {
+                    const parts = dateRangeSpan.textContent.split(' - ');
+                    if (parts.length === 2) { startDate = parts[0].trim(); endDate = parts[1].trim(); }
+                } else {
+                    const startSpan = metadataSpans.find(s =>
+                        /Started running on [0-9]{1,2} [A-Za-z]{3} [0-9]{4}/.test(s.textContent || '')
+                    );
+                    if (startSpan?.textContent) {
+                        const m = startSpan.textContent.match(/Started running on ([0-9]{1,2} [A-Za-z]{3} [0-9]{4})/);
+                        startDate = m ? m[1] : null;
+                    }
+                }
+
+                const allSpans = Array.from(adCard.querySelectorAll('span'));
+                const lowImpressionCount = allSpans.some(s => (s.textContent || '').trim() === 'Low impression count');
+
+                let impressions = null;
+                const impSpan = allSpans.find(s => /Impressions:/.test(s.textContent || ''));
+                if (impSpan) {
+                    const m = (impSpan.textContent || '').match(/Impressions:[ ]*(.+)/);
+                    impressions = m ? m[1].trim() : null;
+                }
+                if (!impressions) {
+                    const countSpan = allSpans.find(s => /^<[0-9]+$/.test((s.textContent || '').trim()));
+                    impressions = countSpan ? (countSpan.textContent || '').trim() : null;
+                }
+
+                const videoEl = adCard.querySelector('video');
+                if (videoEl?.src) {
+                    ads.push({ libraryId, assetType: 'video', assetUrl: videoEl.src, thumbnailUrl: videoEl.poster || null, startDate, endDate, lowImpressionCount, impressions });
+                    return;
+                }
+
+                const images = Array.from(adCard.querySelectorAll('img'));
+                const best = images
+                    .filter(img => img.src && !img.src.includes('data:'))
+                    .sort((a, b) => (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight))[0];
+                if (best?.src) {
+                    ads.push({ libraryId, assetType: 'image', assetUrl: best.src, thumbnailUrl: null, startDate, endDate, lowImpressionCount, impressions });
+                }
+            });
+
+            // Quick diagnostics
+            const pageText = document.body.innerText || '';
+            resolve({
+                ads,
+                adCount: ads.length,
+                preHeight,
+                postHeight,
+                prePos,
+                postPos,
+                clickedSeeMore,
+                hasRateLimit: pageText.includes('rate limit') || pageText.includes('Rate limit'),
+            });
+        }, delayMs);
+    });
+}
+"""
+
+JS_HYDRATION_CHECK = """
+() => {
+    const ads = document.querySelectorAll('div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml');
+    const allDivs = Array.from(document.querySelectorAll('div'));
+    const hasSpinner = allDivs.some(d =>
+        d.getAttribute('role') === 'progressbar' || d.className.includes('loading')
+    );
+    return { adCount: ads.length, hasSpinner };
 }
 """
 
@@ -109,101 +248,6 @@ JS_COLLECT_DIAGNOSTICS = """
 }
 """
 
-JS_EXTRACT_ADVERTISER = """
-() => {
-    const el = document.querySelector('div.x8t9es0.x1ldc4aq.x1xlr1w8.x1cgboj8.x4hq6eo.xq9mrsl.x1yc453h.x1h4wwuj.xeuugli');
-    return el ? (el.textContent || '').trim() || null : null;
-}
-"""
-
-JS_EXTRACT_ADS = """
-() => {
-    const adContainers = document.querySelectorAll('div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml');
-    const ads = [];
-
-    adContainers.forEach((adCard) => {
-        const libraryIdSpan = adCard.querySelector('span.x8t9es0.xw23nyj.xo1l8bm.x63nzvj.x108nfp6.xq9mrsl.x1h4wwuj.xeuugli');
-        const libraryIdMatch = (libraryIdSpan?.textContent || '').match(/Library ID:[ ]*([0-9]+)/);
-        const libraryId = libraryIdMatch ? libraryIdMatch[1] : null;
-        if (!libraryId) return;
-
-        const metadataSpans = Array.from(
-            adCard.querySelectorAll('span.x8t9es0.xw23nyj.xo1l8bm.x63nzvj.x108nfp6.xq9mrsl.x1h4wwuj.xeuugli')
-        );
-        let startDate = null;
-        let endDate = null;
-
-        const dateRangeSpan = metadataSpans.find(s =>
-            /[0-9]{1,2} [A-Za-z]{3} [0-9]{4} - [0-9]{1,2} [A-Za-z]{3} [0-9]{4}/.test(s.textContent || '')
-        );
-        if (dateRangeSpan?.textContent) {
-            const parts = dateRangeSpan.textContent.split(' - ');
-            if (parts.length === 2) {
-                startDate = parts[0].trim();
-                endDate = parts[1].trim();
-            }
-        } else {
-            const startSpan = metadataSpans.find(s =>
-                /Started running on [0-9]{1,2} [A-Za-z]{3} [0-9]{4}/.test(s.textContent || '')
-            );
-            if (startSpan?.textContent) {
-                const m = startSpan.textContent.match(/Started running on ([0-9]{1,2} [A-Za-z]{3} [0-9]{4})/);
-                startDate = m ? m[1] : null;
-            }
-        }
-
-        const allSpans = Array.from(adCard.querySelectorAll('span'));
-        const lowImpressionCount = allSpans.some(s => (s.textContent || '').trim() === 'Low impression count');
-
-        let impressions = null;
-        const impSpan = allSpans.find(s => /Impressions:/.test(s.textContent || ''));
-        if (impSpan) {
-            const m = (impSpan.textContent || '').match(/Impressions:[ ]*(.+)/);
-            impressions = m ? m[1].trim() : null;
-        }
-        if (!impressions) {
-            const countSpan = allSpans.find(s => /^<[0-9]+$/.test((s.textContent || '').trim()));
-            impressions = countSpan ? (countSpan.textContent || '').trim() : null;
-        }
-
-        const videoEl = adCard.querySelector('video');
-        if (videoEl?.src) {
-            ads.push({ libraryId, assetType: 'video', assetUrl: videoEl.src, thumbnailUrl: videoEl.poster || null, startDate, endDate, lowImpressionCount, impressions });
-            return;
-        }
-
-        const images = Array.from(adCard.querySelectorAll('img'));
-        const best = images
-            .filter(img => img.src && !img.src.includes('data:'))
-            .sort((a, b) => (b.naturalWidth * b.naturalHeight) - (a.naturalWidth * a.naturalHeight))[0];
-        if (best?.src) {
-            ads.push({ libraryId, assetType: 'image', assetUrl: best.src, thumbnailUrl: null, startDate, endDate, lowImpressionCount, impressions });
-        }
-    });
-
-    return ads;
-}
-"""
-
-JS_HYDRATION_CHECK = """
-() => {
-    const ads = document.querySelectorAll('div.x1plvlek.xryxfnj.x1gzqxud.x178xt8z.x1lun4ml');
-    const allDivs = Array.from(document.querySelectorAll('div'));
-    const hasSpinner = allDivs.some(d =>
-        d.getAttribute('role') === 'progressbar' || d.className.includes('loading')
-    );
-    return { adCount: ads.length, hasSpinner };
-}
-"""
-
-JS_SCROLL_INFO = """
-() => ({
-    scrollHeight: document.body.scrollHeight,
-    scrollY: window.scrollY,
-    clientHeight: window.innerHeight
-})
-"""
-
 
 # --- Scraper ---
 
@@ -211,17 +255,9 @@ def scrape(facebook_page_id: str, ad_limit: int = DEFAULT_ADS) -> dict:
     start_time = time.time()
     limit = max(MIN_ADS, min(MAX_ADS, ad_limit))
     url = build_url(facebook_page_id)
-    diagnostics = []
-    blocked_requests = []
-    console_errors = []
-    collected_ads = []
-    advertiser_name = None
-    errors = []
 
     log.info(f"[scrape] Starting for {facebook_page_id} (limit: {limit})")
-    log.info(f"[scrape] URL: {url}")
 
-    # State shared between outer scope and page_action callback
     state = {
         "ads": [],
         "advertiser_name": None,
@@ -235,12 +271,9 @@ def scrape(facebook_page_id: str, ad_limit: int = DEFAULT_ADS) -> dict:
         nonlocal state
         action_start = time.time()
 
-        # --- Listen for blocked requests and console errors ---
         def on_response(response):
             if response.status == 403:
-                entry = f"403: {response.url[:200]}"
-                state["blocked_requests"].append(entry)
-                log.warning(f"[scrape] Blocked: {entry}")
+                state["blocked_requests"].append(f"403: {response.url[:200]}")
 
         def on_console(msg):
             if msg.type == "error":
@@ -249,161 +282,108 @@ def scrape(facebook_page_id: str, ad_limit: int = DEFAULT_ADS) -> dict:
         page.on("response", on_response)
         page.on("console", on_console)
 
-        # --- Phase 1: Cookie consent ---
-        log.info("[scrape] Phase 1: Dismissing cookie consent...")
-        try:
-            result = page.evaluate(JS_DISMISS_COOKIE)
-            log.info(f"[scrape] Cookie consent: {result}")
-            if result == "dismissed":
-                page.wait_for_timeout(1000)
-        except Exception as e:
-            log.warning(f"[scrape] Cookie consent error: {e}")
-
-        # --- Phase 2: Wait for React hydration ---
-        log.info("[scrape] Phase 2: Waiting for React hydration...")
+        # --- Phase 1+2: Cookie + hydration (poll every 1s, not 2s) ---
+        log.info("[scrape] Waiting for hydration...")
         hydrated = False
-        for i in range(30):
+        for i in range(20):
             try:
-                hydration = page.evaluate(JS_HYDRATION_CHECK)
-                if i % 5 == 0 or (hydration["adCount"] > 0 and not hydration["hasSpinner"]):
-                    log.info(f"[scrape] Hydration check #{i}: {hydration['adCount']} ads, spinner: {hydration['hasSpinner']}")
-                if hydration["adCount"] > 0 and not hydration["hasSpinner"]:
-                    log.info("[scrape] Hydration complete")
+                h = page.evaluate(JS_HYDRATION_CHECK)
+                if i % 5 == 0 or (h["adCount"] > 0 and not h["hasSpinner"]):
+                    log.info(f"[scrape] Hydration #{i}: {h['adCount']} ads, spinner: {h['hasSpinner']}")
+                if h["adCount"] > 0 and not h["hasSpinner"]:
                     hydrated = True
                     break
             except Exception as e:
-                log.warning(f"[scrape] Hydration check error: {e}")
-            page.wait_for_timeout(2000)
+                log.warning(f"[scrape] Hydration error: {e}")
+            page.wait_for_timeout(1000)
 
         if not hydrated:
-            log.warning("[scrape] Hydration did not complete within 60s, continuing")
+            log.warning("[scrape] Hydration incomplete after 20s, continuing")
 
-        # Extra settle time
-        page.wait_for_timeout(3000)
-
-        # --- Phase 3: Collect initial diagnostics ---
-        log.info("[scrape] Phase 3: Collecting diagnostics...")
+        # --- Phase 3: Init (cookie dismiss + diagnostics + advertiser) — ONE call ---
+        log.info("[scrape] Collecting initial state...")
+        init = {}
         try:
-            diag = page.evaluate(JS_COLLECT_DIAGNOSTICS)
-            diag["label"] = "after-hydration"
-            state["diagnostics"].append(diag)
-            log.info(f"[scrape] Diagnostics: adContainerCount={diag['adContainerCount']}, "
-                      f"hasRateLimit={diag['hasRateLimit']}, hasCaptcha={diag['hasCaptcha']}, "
-                      f"hasLoginWall={diag['hasLoginWall']}, hasErrorMessage={diag['hasErrorMessage']}, "
-                      f"hasSeeMoreButton={diag['hasSeeMoreButton']}, title={diag['title']}")
+            init = page.evaluate(JS_INIT, SCROLL_DELAY_MS)
+            state["advertiser_name"] = init["advertiserName"]
+            state["diagnostics"].append({
+                "label": "after-hydration",
+                "adContainerCount": init["adCount"],
+                "hasRateLimit": init["hasRateLimit"],
+                "hasCaptcha": init["hasCaptcha"],
+                "hasLoginWall": init["hasLoginWall"],
+                "hasErrorMessage": init["hasErrorMessage"],
+                "hasSeeMoreButton": init["hasSeeMoreButton"],
+                "scrollHeight": init["scrollHeight"],
+                "title": init["title"],
+            })
+            log.info(f"[scrape] Cookie: {init['cookieResult']}, Advertiser: {init['advertiserName']}, "
+                     f"Ads: {init['adCount']}, RateLimit: {init['hasRateLimit']}, "
+                     f"SeeMore: {init['hasSeeMoreButton']}")
         except Exception as e:
-            log.error(f"[scrape] Diagnostics error: {e}")
+            log.error(f"[scrape] Init error: {e}")
 
-        # --- Phase 4: Extract advertiser name ---
-        try:
-            state["advertiser_name"] = page.evaluate(JS_EXTRACT_ADVERTISER)
-            if state["advertiser_name"]:
-                log.info(f"[scrape] Advertiser: \"{state['advertiser_name']}\"")
-        except Exception as e:
-            log.warning(f"[scrape] Advertiser name error: {e}")
+        if init.get("cookieResult") == "dismissed":
+            page.wait_for_timeout(500)
 
-        # --- Phase 5: Scroll loop ---
-        log.info(f"[scrape] Phase 5: Starting scroll loop (target: {limit} ads)...")
-        stale_scroll_count = 0
-        previous_ad_count = 0
-        scroll_iteration = 0
+        # --- Phase 4: Scroll loop — ONE evaluate per iteration ---
+        log.info(f"[scrape] Starting scroll loop (target: {limit})...")
+        stale_count = 0
+        prev_count = 0
+        iteration = 0
 
         while True:
-            elapsed_ms = (time.time() - action_start) * 1000
-            if elapsed_ms > DEFAULT_TIMEOUT_MS:
-                log.warning(f"[scrape] Timeout reached at {len(state['ads'])} ads ({elapsed_ms:.0f}ms)")
+            elapsed = (time.time() - action_start) * 1000
+            if elapsed > DEFAULT_TIMEOUT_MS:
+                log.warning(f"[scrape] Timeout at {len(state['ads'])} ads ({elapsed:.0f}ms)")
                 break
 
-            scroll_iteration += 1
+            iteration += 1
 
-            # Get pre-scroll state
+            # Single call: scroll + wait + extract — all inside the browser
             try:
-                pre = page.evaluate(JS_SCROLL_INFO)
+                result = page.evaluate(JS_SCROLL_AND_EXTRACT, SCROLL_DELAY_MS)
             except Exception as e:
-                log.error(f"[scrape] Pre-scroll info error: {e}")
-                break
-
-            # Scroll to bottom
-            page.evaluate("() => window.scrollTo(0, document.body.scrollHeight)")
-
-            # Click "See more" if visible
-            try:
-                see_more = page.locator('button:has-text("See more"), [role="button"]:has-text("See more")').first
-                if see_more.is_visible(timeout=500):
-                    see_more.click()
-                    log.info(f"[scrape] Clicked 'See more' on scroll #{scroll_iteration}")
-                    page.wait_for_timeout(1000)
-            except Exception:
-                pass
-
-            # Wait for content to load
-            page.wait_for_timeout(SCROLL_DELAY_MS)
-
-            # Get post-scroll state
-            try:
-                post = page.evaluate(JS_SCROLL_INFO)
-            except Exception as e:
-                log.error(f"[scrape] Post-scroll info error: {e}")
-                break
-
-            # Extract ads
-            try:
-                raw_ads = page.evaluate(JS_EXTRACT_ADS)
-                state["ads"] = raw_ads
-            except Exception as e:
-                log.error(f"[scrape] Ad extraction error: {e}")
+                log.error(f"[scrape] Scroll+extract error: {e}")
                 state["errors"].append(str(e))
                 break
 
-            current_count = len(state["ads"])
+            state["ads"] = result["ads"]
+            count = result["adCount"]
+
             log.info(
-                f"[scrape] Scroll #{scroll_iteration}: {current_count} ads "
-                f"(prev: {previous_ad_count}, stale: {stale_scroll_count}/{MAX_STALE_SCROLLS}) | "
-                f"height: {pre['scrollHeight']}->{post['scrollHeight']}, "
-                f"pos: {pre['scrollY']:.0f}->{post['scrollY']:.0f}"
+                f"[scrape] #{iteration}: {count} ads (prev: {prev_count}, stale: {stale_count}/{MAX_STALE_SCROLLS}) | "
+                f"height: {result['preHeight']}->{result['postHeight']}, "
+                f"seeMore: {result['clickedSeeMore']}, rateLimit: {result['hasRateLimit']}"
             )
 
-            # Check if we have enough
-            if current_count >= limit:
-                log.info(f"[scrape] Reached target: {current_count} >= {limit}")
+            if count >= limit:
+                log.info(f"[scrape] Target reached: {count} >= {limit}")
                 break
 
-            # Stale scroll detection
-            if current_count == previous_ad_count:
-                stale_scroll_count += 1
-                if stale_scroll_count == 1:
-                    try:
-                        stale_diag = page.evaluate(JS_COLLECT_DIAGNOSTICS)
-                        stale_diag["label"] = "first-stale-scroll"
-                        state["diagnostics"].append(stale_diag)
-                        log.info(f"[scrape] First stale scroll diagnostics: "
-                                  f"hasRateLimit={stale_diag['hasRateLimit']}, "
-                                  f"hasSeeMoreButton={stale_diag['hasSeeMoreButton']}")
-                    except Exception:
-                        pass
-                if stale_scroll_count >= MAX_STALE_SCROLLS:
-                    log.info(f"[scrape] Stopping: {MAX_STALE_SCROLLS} stale scrolls at {current_count} ads")
+            if count == prev_count:
+                stale_count += 1
+                if stale_count >= MAX_STALE_SCROLLS:
+                    log.info(f"[scrape] Stopping: {MAX_STALE_SCROLLS} stale scrolls at {count} ads")
                     break
             else:
-                stale_scroll_count = 0
+                stale_count = 0
 
-            previous_ad_count = current_count
+            prev_count = count
 
-        # --- Final diagnostics ---
+        # Final diagnostics — one call
         try:
-            final_diag = page.evaluate(JS_COLLECT_DIAGNOSTICS)
-            final_diag["label"] = "after-scrape-complete"
-            state["diagnostics"].append(final_diag)
+            final = page.evaluate(JS_COLLECT_DIAGNOSTICS)
+            final["label"] = "after-scrape-complete"
+            state["diagnostics"].append(final)
         except Exception:
             pass
 
-        log.info(f"[scrape] page_action complete: {len(state['ads'])} ads in {(time.time() - action_start):.1f}s")
+        log.info(f"[scrape] page_action done: {len(state['ads'])} ads in {(time.time() - action_start):.1f}s")
 
-    # --- Execute with StealthyFetcher ---
+    # --- Execute ---
     try:
         log.info("[scrape] Launching StealthyFetcher...")
-        log.info("[scrape] Config: headless=True, network_idle=True, block_webrtc=True, hide_canvas=True, allow_webgl=True")
-
         response = StealthyFetcher.fetch(
             url,
             headless=True,
@@ -414,39 +394,28 @@ def scrape(facebook_page_id: str, ad_limit: int = DEFAULT_ADS) -> dict:
             page_action=page_action,
             timeout=60000,
         )
-
-        log.info(f"[scrape] StealthyFetcher returned status: {response.status}")
-
-        # Build result from state
-        ads = state["ads"][:limit]
-        collected_ads = [asdict(ScrapedAd(**ad)) for ad in ads]
-        advertiser_name = state["advertiser_name"]
-        diagnostics = state["diagnostics"]
-        blocked_requests = state["blocked_requests"]
-        console_errors = state["console_errors"]
-        errors = state["errors"]
-
+        log.info(f"[scrape] Fetcher returned status: {response.status}")
     except Exception as e:
-        log.error(f"[scrape] StealthyFetcher failed: {e}", exc_info=True)
-        errors.append(str(e))
+        log.error(f"[scrape] Fetcher failed: {e}", exc_info=True)
+        state["errors"].append(str(e))
 
     duration_ms = int((time.time() - start_time) * 1000)
-    success = len(collected_ads) > 0 and len(errors) == 0
+    ads = state["ads"][:limit]
+    collected = [asdict(ScrapedAd(**ad)) for ad in ads]
+    success = len(collected) > 0 and not state["errors"]
 
-    log.info(f"[scrape] DONE: success={success}, ads={len(collected_ads)}, duration={duration_ms}ms, errors={errors}")
-    if blocked_requests:
-        log.warning(f"[scrape] Blocked requests: {blocked_requests}")
+    log.info(f"[scrape] DONE: success={success}, ads={len(collected)}, duration={duration_ms}ms")
 
     return asdict(ScrapeResult(
         success=success,
-        ads=collected_ads,
-        totalFound=len(collected_ads),
-        errors=errors,
+        ads=collected,
+        totalFound=len(collected),
+        errors=state["errors"],
         durationMs=duration_ms,
-        advertiserName=advertiser_name,
-        diagnostics=diagnostics,
-        blockedRequests=blocked_requests,
-        consoleErrors=console_errors,
+        advertiserName=state["advertiser_name"],
+        diagnostics=state["diagnostics"],
+        blockedRequests=state["blocked_requests"],
+        consoleErrors=state["console_errors"],
     ))
 
 
@@ -457,7 +426,6 @@ def diagnose(facebook_page_id: str) -> dict:
     url = build_url(facebook_page_id)
 
     log.info(f"[diagnose] Starting for {facebook_page_id}")
-    log.info(f"[diagnose] URL: {url}")
 
     state = {
         "page_diagnostics": {},
@@ -471,7 +439,6 @@ def diagnose(facebook_page_id: str) -> dict:
     def page_action(page):
         nonlocal state
 
-        # Capture console
         def on_console(msg):
             state["console_messages"].append({"type": msg.type, "text": msg.text[:500]})
 
@@ -482,88 +449,100 @@ def diagnose(facebook_page_id: str) -> dict:
         page.on("console", on_console)
         page.on("response", on_response)
 
-        # Cookie consent
-        log.info("[diagnose] Dismissing cookie consent...")
+        # Cookie + settle
         try:
-            page.evaluate(JS_DISMISS_COOKIE)
-            page.wait_for_timeout(1000)
+            page.evaluate("""() => {
+                const btns = document.querySelectorAll('button, [role="button"]');
+                for (const b of btns) {
+                    const t = (b.textContent || '').trim().toLowerCase();
+                    if (t.includes('allow all cookies') || t.includes('accept all')) { b.click(); return; }
+                }
+            }""")
         except Exception:
             pass
+        page.wait_for_timeout(3000)
 
-        # Wait for settle
-        page.wait_for_timeout(5000)
-
-        # Page diagnostics
-        log.info("[diagnose] Collecting page diagnostics...")
+        # All diagnostics in one call
+        log.info("[diagnose] Collecting diagnostics + scroll test...")
         try:
-            state["page_diagnostics"] = page.evaluate(JS_COLLECT_DIAGNOSTICS)
-            log.info(f"[diagnose] Page diag: {json.dumps(state['page_diagnostics'], indent=2)}")
-        except Exception as e:
-            log.error(f"[diagnose] Page diagnostics error: {e}")
-
-        # JS state
-        log.info("[diagnose] Checking JS state...")
-        try:
-            state["js_state"] = page.evaluate("""
-                () => {
+            result = page.evaluate("""
+            (adSelector) => {
+                return new Promise((resolve) => {
+                    const body = document.body;
+                    const pageText = body.innerText || '';
                     const scripts = Array.from(document.querySelectorAll('script[src]'));
-                    return {
+                    const allButtons = Array.from(document.querySelectorAll('button, [role="button"]'));
+                    const seeMore = allButtons.find(b => /see more|load more|show more/i.test(b.textContent || ''));
+                    const allDivs = Array.from(document.querySelectorAll('div'));
+
+                    const pageDiag = {
+                        scrollHeight: body.scrollHeight,
+                        clientHeight: document.documentElement.clientHeight,
+                        scrollY: window.scrollY,
+                        adContainerCount: document.querySelectorAll(adSelector).length,
+                        hasRateLimit: pageText.includes('rate limit') || pageText.includes('Rate limit'),
+                        hasCaptcha: !!document.querySelector('iframe[src*="captcha"]') || pageText.includes('CAPTCHA'),
+                        hasLoginWall: pageText.includes('Log in') && pageText.includes('Create new account'),
+                        hasErrorMessage: pageText.includes('Something went wrong'),
+                        hasLoadingSpinner: allDivs.some(d => d.getAttribute('role') === 'progressbar'),
+                        hasSeeMoreButton: seeMore ? seeMore.textContent.trim() : null,
+                        title: document.title,
+                    };
+
+                    const jsState = {
                         totalScripts: scripts.length,
-                        scriptSrcs: scripts.slice(0, 20).map(s => (s.getAttribute('src') || '').substring(0, 100)),
                         hasFbJs: scripts.some(s => (s.getAttribute('src') || '').includes('rsrc.php')),
-                        bodyClassCount: document.body.className.split(' ').length,
+                        bodyClassCount: body.className.split(' ').length,
                         htmlLang: document.documentElement.lang,
                     };
-                }
-            """)
-            log.info(f"[diagnose] JS state: {json.dumps(state['js_state'])}")
-        except Exception as e:
-            log.error(f"[diagnose] JS state error: {e}")
 
-        # Scroll test
-        log.info("[diagnose] Testing scroll...")
-        try:
-            pre_scroll_ads = page.evaluate(f"() => document.querySelectorAll('{AD_CONTAINER_SELECTOR}').length")
-            pre_scroll_height = page.evaluate("() => document.body.scrollHeight")
+                    // Scroll test
+                    const preAds = document.querySelectorAll(adSelector).length;
+                    const preHeight = body.scrollHeight;
+                    window.scrollTo({ top: body.scrollHeight, behavior: 'smooth' });
 
-            page.evaluate("() => window.scrollTo({ top: document.body.scrollHeight, behavior: 'smooth' })")
-            page.wait_for_timeout(5000)
+                    setTimeout(() => {
+                        const postAds = document.querySelectorAll(adSelector).length;
+                        const postHeight = body.scrollHeight;
+                        const trulyLoaded = preAds > 0 ? postAds > preAds : postAds > 25;
 
-            post_scroll_ads = page.evaluate(f"() => document.querySelectorAll('{AD_CONTAINER_SELECTOR}').length")
-            post_scroll_height = page.evaluate("() => document.body.scrollHeight")
-
-            scroll_truly_loaded = (
-                (post_scroll_ads > pre_scroll_ads) if pre_scroll_ads > 0
-                else (post_scroll_ads > 25)
-            )
-
-            state["scroll_test"] = {
-                "preScrollAds": pre_scroll_ads,
-                "postScrollAds": post_scroll_ads,
-                "preScrollHeight": pre_scroll_height,
-                "postScrollHeight": post_scroll_height,
-                "newAdsLoaded": post_scroll_ads - pre_scroll_ads,
-                "heightGrew": post_scroll_height > pre_scroll_height,
-                "verdict": "INFINITE_SCROLL_WORKING" if scroll_truly_loaded else "INFINITE_SCROLL_BROKEN",
+                        resolve({
+                            pageDiag,
+                            jsState,
+                            scrollTest: {
+                                preScrollAds: preAds,
+                                postScrollAds: postAds,
+                                preScrollHeight: preHeight,
+                                postScrollHeight: postHeight,
+                                newAdsLoaded: postAds - preAds,
+                                heightGrew: postHeight > preHeight,
+                                verdict: trulyLoaded ? 'INFINITE_SCROLL_WORKING' : 'INFINITE_SCROLL_BROKEN',
+                            },
+                        });
+                    }, 5000);
+                });
             }
-            log.info(f"[diagnose] Scroll test: {json.dumps(state['scroll_test'])}")
+            """, AD_CONTAINER_SELECTOR)
+
+            state["page_diagnostics"] = result["pageDiag"]
+            state["js_state"] = result["jsState"]
+            state["scroll_test"] = result["scrollTest"]
+            log.info(f"[diagnose] Diag: {json.dumps(result['pageDiag'])}")
+            log.info(f"[diagnose] JS: {json.dumps(result['jsState'])}")
+            log.info(f"[diagnose] Scroll: {json.dumps(result['scrollTest'])}")
         except Exception as e:
-            log.error(f"[diagnose] Scroll test error: {e}")
-            state["scroll_test"] = {"error": str(e)}
+            log.error(f"[diagnose] Diagnostics error: {e}")
 
         # Screenshot
-        log.info("[diagnose] Taking screenshot...")
         try:
             buf = page.screenshot(type="jpeg", quality=70, full_page=False)
             import base64
             state["screenshot_b64"] = base64.b64encode(buf).decode("utf-8")
-            log.info(f"[diagnose] Screenshot captured: {len(buf)} bytes")
+            log.info(f"[diagnose] Screenshot: {len(buf)} bytes")
         except Exception as e:
             log.error(f"[diagnose] Screenshot error: {e}")
 
-    # Execute
     try:
-        log.info("[diagnose] Launching StealthyFetcher...")
         response = StealthyFetcher.fetch(
             url,
             headless=True,
@@ -574,13 +553,10 @@ def diagnose(facebook_page_id: str) -> dict:
             page_action=page_action,
             timeout=60000,
         )
-        log.info(f"[diagnose] StealthyFetcher returned status: {response.status}")
+        log.info(f"[diagnose] Fetcher status: {response.status}")
     except Exception as e:
-        log.error(f"[diagnose] StealthyFetcher failed: {e}", exc_info=True)
-        return {
-            "error": str(e),
-            "durationMs": int((time.time() - start_time) * 1000),
-        }
+        log.error(f"[diagnose] Failed: {e}", exc_info=True)
+        return {"error": str(e), "durationMs": int((time.time() - start_time) * 1000)}
 
     duration_ms = int((time.time() - start_time) * 1000)
     log.info(f"[diagnose] DONE in {duration_ms}ms")
