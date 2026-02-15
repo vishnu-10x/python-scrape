@@ -1,0 +1,10 @@
+version: 1.0
+runtime: docker
+build:
+  commands:
+    build:
+      - docker build -t scrapling-scraper .
+run:
+  network:
+    port: 3003
+    env: PORT
